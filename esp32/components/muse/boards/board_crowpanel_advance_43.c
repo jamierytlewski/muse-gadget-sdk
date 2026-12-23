@@ -34,6 +34,7 @@
 #include "esp_lv_adapter.h"
 #include "esp_sleep.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #include "muse_audio.h"
@@ -52,6 +53,7 @@ static const char *TAG = "board";
 #define I2C_SCL GPIO_NUM_16
 #define I2C_HZ 400000
 #define STC8_ADDR 0x30
+#define BACKLIGHT_TRIES 3   /* a backlight command the STC8 missed goes again */
 #define GT911_ADDR ESP_LCD_TOUCH_IO_I2C_GT911_ADDRESS
 
 #define TALK_GPIO GPIO_NUM_0
@@ -64,7 +66,9 @@ static esp_lcd_panel_io_handle_t s_touch_io;
 static esp_lcd_touch_handle_t s_touch;
 static muse_gpio_button_t s_talk;
 static i2s_chan_handle_t s_mic_rx;
-static volatile uint8_t s_backlight = 245;   /* last STC8 backlight command (245 = off) */
+static volatile uint8_t s_backlight = 245;   /* the backlight level asked for (245 = off) */
+static StaticSemaphore_t s_backlight_lock_buf;
+static SemaphoreHandle_t s_backlight_lock;   /* s_backlight is set and sent under it */
 
 static esp_err_t stc8_command(uint8_t command)
 {
@@ -73,6 +77,9 @@ static esp_err_t stc8_command(uint8_t command)
 
 static esp_err_t init(void)
 {
+    if (!s_backlight_lock) {
+        s_backlight_lock = xSemaphoreCreateMutexStatic(&s_backlight_lock_buf);
+    }
     const i2c_master_bus_config_t i2c_cfg = {
         .i2c_port = I2C_NUM_0,
         .sda_io_num = I2C_SDA,
@@ -98,15 +105,39 @@ static esp_err_t init(void)
     return ESP_OK;
 }
 
+/* Sends s_backlight, under s_backlight_lock. The UI asks for a level once,
+ * so one missed command would leave the panel dark under a running UI. */
+static esp_err_t send_backlight(void)
+{
+    esp_err_t err = ESP_FAIL;
+    for (int i = 0; i < BACKLIGHT_TRIES && err != ESP_OK; i++) {
+        err = stc8_command(s_backlight);
+    }
+    return err;
+}
+
 static void set_brightness(int pct)
 {
     pct = pct < 0 ? 0 : pct > 100 ? 100 : pct;
-    const uint8_t command = (uint8_t)((100 - pct) * 245 / 100);
-    s_backlight = command;
-    esp_err_t err = stc8_command(command);
+    xSemaphoreTake(s_backlight_lock, portMAX_DELAY);
+    s_backlight = (uint8_t)((100 - pct) * 245 / 100);
+    esp_err_t err = send_backlight();
+    xSemaphoreGive(s_backlight_lock);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "set backlight to %d%%: %s", pct, esp_err_to_name(err));
     }
+}
+
+/* The V1.3 notes list 0-245 as backlight levels, so the microphone path's
+ * command 2 may have changed the backlight: put back the level asked for.
+ * Under the lock, a level the UI asks for meanwhile is sent after it, never
+ * overwritten by the older one. */
+static esp_err_t restore_backlight(void)
+{
+    xSemaphoreTake(s_backlight_lock, portMAX_DELAY);
+    esp_err_t err = send_backlight();
+    xSemaphoreGive(s_backlight_lock);
+    return err;
 }
 
 static esp_err_t recover_touch(void)
@@ -360,9 +391,7 @@ static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t 
 
     /* STC8 command 248 enables the speaker amplifier. */
     ESP_RETURN_ON_ERROR(stc8_command(248), TAG, "speaker amplifier");
-    /* The V1.3 notes list 0-245 as backlight levels, so command 2 may have
-     * changed the backlight the UI already set: put it back. */
-    ESP_RETURN_ON_ERROR(stc8_command(s_backlight), TAG, "restore backlight");
+    ESP_RETURN_ON_ERROR(restore_backlight(), TAG, "restore backlight");
     audio_codec_i2s_cfg_t tx_data_cfg = { .port = I2S_NUM_1, .tx_handle = tx };
     const audio_codec_data_if_t *tx_data = audio_codec_new_i2s_data(&tx_data_cfg);
     ESP_RETURN_ON_FALSE(tx_data, ESP_ERR_NO_MEM, TAG, "speaker data interface");
